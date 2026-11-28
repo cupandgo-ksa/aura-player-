@@ -1,6 +1,17 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="96dp" android:height="96dp" android:viewportWidth="96" android:viewportHeight="96">
-    <path android:fillColor="#102630" android:pathData="M0,0h96v96h-96z"/>
-    <path android:fillColor="#9CE4DE" android:pathData="M19,22 Q19,17 24,17 L72,17 Q77,17 77,22 L77,74 Q77,79 72,79 L24,79 Q19,79 19,74 Z"/>
-    <path android:fillColor="#183D4A" android:pathData="M29,27h38v42h-38z"/>
-    <path android:fillColor="#B8FBF3" android:pathData="M41,35 L41,61 L61,48 Z"/>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="96dp" android:height="96dp"
+    android:viewportWidth="96" android:viewportHeight="96">
+    <!-- Frosted-glass squircle, iPhone-style -->
+    <path android:pathData="M26,4 H70 Q92,4 92,26 V70 Q92,92 70,92 H26 Q4,92 4,70 V26 Q4,4 26,4 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startColor="#8FE9FF" android:centerColor="#1E9DC4" android:endColor="#0A2E3F" android:angle="135" android:type="linear"/>
+        </aapt:attr>
+    </path>
+    <!-- Gloss highlight at the top of the glass -->
+    <path android:fillColor="#33FFFFFF" android:pathData="M14,26 a34,12 0 1,0 68,0 a34,12 0 1,0 -68,0 Z"/>
+    <!-- Bold white "A" -->
+    <path android:fillColor="#FFFFFF" android:pathData="M48,24 L72,72 L60,72 L48,42 L36,72 L24,72 Z"/>
+    <!-- Play triangle in the counter of the "A" -->
+    <path android:fillColor="#0B2B3A" android:pathData="M44,55 L55,62 L44,69 Z"/>
 </vector>

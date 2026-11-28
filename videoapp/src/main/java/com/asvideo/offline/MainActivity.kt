@@ -54,9 +54,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.pointerInput
@@ -565,7 +567,7 @@ class MainActivity : ComponentActivity() {
             }
             if (dialog.isNotEmpty()) Options()
             if (playbackError.isNotEmpty()) AlertDialog(onDismissRequest = { playbackError = "" },
-                title = { Text("Video player") }, text = { Text(playbackError) },
+                title = { Text("A PLAYER") }, text = { Text(playbackError) },
                 confirmButton = { TextButton(onClick = { playbackError = "" }) { Text("OK") } })
         }
         }
@@ -593,12 +595,12 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(24.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(43.dp).clip(RoundedCornerShape(15.dp)).background(Aqua.copy(alpha=.23f)), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(43.dp).iosGlass(RoundedCornerShape(15.dp), theme == "light").background(Aqua.copy(alpha = .18f), RoundedCornerShape(15.dp)), contentAlignment = Alignment.Center) {
                     Icon(Icons.Default.PlayCircle, null, tint = Aqua, modifier = Modifier.size(28.dp))
                 }
                 Spacer(Modifier.width(11.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("A S VIDEO", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                    Text("A PLAYER", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                     Text("YOUR OFFLINE CINEMA", color = Muted, fontSize = 10.sp, letterSpacing = 1.4.sp)
                 }
                 CircleButton(Icons.Default.Settings, "Settings") { dialog = "settings" }
@@ -735,7 +737,7 @@ class MainActivity : ComponentActivity() {
                     CircleButton(Icons.Default.KeyboardArrowDown, "Back") { closePlayer() }
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("NOW PLAYING", color = Aqua, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
-                        Text("A S VIDEO", color = Muted, fontSize = 12.sp)
+                        Text("A PLAYER", color = Muted, fontSize = 12.sp)
                     }
                     CircleButton(Icons.Default.MoreVert, "More options") { dialog = "more" }
                 }
@@ -817,8 +819,9 @@ class MainActivity : ComponentActivity() {
                                 gestureText = ""
                             }
                         })
-                    if (gestureText.isNotEmpty()) Text(gestureText, color = Ink, modifier = Modifier.align(Alignment.Center).clip(RoundedCornerShape(20.dp))
-                        .background(Dark.copy(alpha=.8f)).padding(14.dp), fontSize = 13.sp)
+                    if (gestureText.isNotEmpty()) Box(Modifier.align(Alignment.Center).iosGlass(RoundedCornerShape(20.dp), theme == "light").padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        Text(gestureText, color = Ink, fontSize = 13.sp)
+                    }
                     Crossfade(targetState = controlsVisible || locked, modifier = Modifier.fillMaxSize(), label = "videoControls") { visible ->
                         if (visible) Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Black.copy(alpha=.52f), Color.Transparent, Color.Black.copy(alpha=.6f))))) {
                             CircleButton(if (locked) Icons.Default.LockOpen else Icons.Default.Lock, if (locked) "Unlock" else "Lock",
@@ -831,7 +834,9 @@ class MainActivity : ComponentActivity() {
                                     }
                                     CircleButton(Icons.Default.Forward10, "Forward ten seconds") { p?.seekTo(p.currentPosition + 10000) }
                                 }
-                                Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                                Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .iosGlass(RoundedCornerShape(22.dp), theme == "light").padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                Column(Modifier.fillMaxWidth()) {
                                     if (fullscreen) {
                                         Slider(value = (if (seekPreview >= 0) seekPreview else position.toFloat()).coerceIn(0f, duration.coerceAtLeast(1).toFloat()),
                                             onValueChange = { seekPreview = it },
@@ -850,6 +855,7 @@ class MainActivity : ComponentActivity() {
                                         CircleButton(Icons.Default.AspectRatio, "Aspect ratio") { dialog = "aspect" }
                                         CircleButton(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Fullscreen") { toggleFullscreen() }
                                     }
+                                }
                                 }
                             }
                         }
@@ -917,7 +923,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Options() {
         val type = dialog
         androidx.compose.ui.window.Dialog(onDismissRequest = { dialog = "" }) {
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(if (theme == "light") Color(0xFFF0F8FF) else Color(0xFF1B3440))
+            Column(Modifier.fillMaxWidth().iosGlass(RoundedCornerShape(28.dp), theme == "light")
                 .verticalScroll(rememberScrollState()).padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(when (type) { "speed" -> "Playback speed"; "aspect" -> "Video fit"; "tracks" -> "Audio tracks"; "subtitles" -> "Subtitles"; "settings" -> "Settings"; "sound" -> "Sound"; "timer" -> "Sleep timer"; "vault" -> "Private videos"; else -> "Video options" },
@@ -942,7 +948,7 @@ class MainActivity : ComponentActivity() {
                     }
                     "settings" -> {
                         Text("Appearance", color = Muted, fontSize = 12.sp)
-                        listOf("dark" to "Water glass · dark", "light" to "Water glass · light", "amoled" to "AMOLED black").forEach { (value, label) ->
+                        listOf("dark" to "Liquid glass · dark", "light" to "Liquid glass · light", "amoled" to "AMOLED black").forEach { (value, label) ->
                             OptionRow(label, theme == value) { theme = value; prefs.edit().putString("theme", value).apply() }
                         }
                         OptionRow("Background audio", backgroundAudio) {
@@ -1019,6 +1025,10 @@ class MainActivity : ComponentActivity() {
                         OptionRow("Audio and subtitle tracks", false) { dialog = "tracks" }
                         OptionRow("Reset zoom", zoom != 1f) { zoom = 1f; dialog = "" }
                         OptionRow("Sleep timer", sleepMinutes > 0) { dialog = "timer" }
+                        OptionRow("Night mode", theme == "dark") {
+                            theme = if (theme == "dark") "light" else "dark"
+                            prefs.edit().putString("theme", theme).apply()
+                        }
                         OptionRow("Settings", false) { dialog = "settings" }
                     }
                 }
@@ -1034,39 +1044,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // iPhone-style liquid glass: translucent fill, specular top edge, gradient
+    // hairline border and a soft drop shadow. Every card, pill, button and
+    // dialog in A PLAYER goes through here so the whole app feels like one
+    // piece of frosted glass.
+    private fun Modifier.iosGlass(shape: Shape, light: Boolean) =
+        this.shadow(18.dp, shape, ambientColor = Color.Black.copy(alpha = .28f), spotColor = Color.Black.copy(alpha = .28f))
+            .clip(shape)
+            .background(Brush.verticalGradient(
+                if (light) listOf(Color.White.copy(.88f), Color.White.copy(.66f), Color.White.copy(.52f))
+                else listOf(Color.White.copy(.20f), Color.White.copy(.11f), Color.White.copy(.06f))))
+            .border(1.dp, Brush.linearGradient(
+                listOf(Color.White.copy(if (light) .95f else .55f), Color.White.copy(if (light) .55f else .16f),
+                    Color.White.copy(if (light) .80f else .30f)),
+                start = Offset.Zero, end = Offset(900f, 900f)), shape)
+
     @Composable private fun Glass(content: @Composable () -> Unit) {
         val shape = RoundedCornerShape(24.dp)
         val light = theme == "light"
-        Box(Modifier.shadow(16.dp, shape).clip(shape).background(Brush.verticalGradient(
-            if (light) listOf(Color.White.copy(.78f), Color.White.copy(.50f), Color.White.copy(.38f))
-            else listOf(Color.White.copy(.18f), Color.White.copy(.105f), Color.White.copy(.065f))))
-            .border(1.dp, Color.White.copy(if (light) .92f else .26f), shape)) { content() }
+        Box(Modifier.iosGlass(shape, light)) {
+            // diagonal sheen, brightest at the top-left, like light on glass
+            Box(Modifier.matchParentSize().background(Brush.linearGradient(
+                listOf(Color.White.copy(if (light) .30f else .15f), Color.Transparent),
+                start = Offset.Zero, end = Offset(700f, 700f))))
+            // hairline highlight along the top edge
+            Box(Modifier.fillMaxWidth().height(1.dp).padding(horizontal = 24.dp)
+                .background(Color.White.copy(if (light) .75f else .40f)).align(Alignment.TopCenter))
+            content()
+        }
     }
 
     @Composable private fun Pill(text: String, active: Boolean, click: () -> Unit) {
-        Surface(onClick = click, shape = RoundedCornerShape(15.dp), color = if (active) Aqua.copy(alpha=.21f) else Card,
-            border = androidx.compose.foundation.BorderStroke(1.dp, if (active) Aqua.copy(alpha=.65f) else Stroke.copy(alpha=.35f))) {
-            Text(text, color = if (active) Aqua else Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+        val shape = RoundedCornerShape(15.dp)
+        Box(Modifier.iosGlass(shape, theme == "light").clip(shape).clickable(onClick = click)
+            .background(if (active) Aqua.copy(alpha = .22f) else Color.Transparent, shape)
+            .padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Text(text, color = if (active) Aqua else Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 
     @Composable private fun CircleButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String,
         modifier: Modifier = Modifier, big: Boolean = false, selected: Boolean = false, click: () -> Unit) {
-        Surface(onClick = click, modifier = modifier.size(if (big) 66.dp else 42.dp),
-            shape = CircleShape,
-            color = if (big || selected) Aqua.copy(alpha=.28f) else Card,
-            border = androidx.compose.foundation.BorderStroke(1.dp, if (big || selected) Aqua.copy(alpha=.7f) else Stroke.copy(alpha=.45f)),
-            shadowElevation = if (big) 11.dp else 2.dp) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(icon, label, tint = if (big || selected) Aqua else Ink, modifier = Modifier.size(if (big) 31.dp else 22.dp))
-            }
+        Box(Modifier.then(modifier).size(if (big) 66.dp else 42.dp).iosGlass(CircleShape, theme == "light")
+            .clip(CircleShape).clickable(onClick = click)
+            .background(if (big || selected) Aqua.copy(alpha = .25f) else Color.Transparent, CircleShape),
+            contentAlignment = Alignment.Center) {
+            Icon(icon, label, tint = if (big || selected) Aqua else Ink, modifier = Modifier.size(if (big) 31.dp else 22.dp))
         }
     }
 
     @Composable private fun ActionChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier, click: () -> Unit) {
-        Surface(onClick = click, modifier = modifier, shape = RoundedCornerShape(15.dp), color = Card,
-            border = androidx.compose.foundation.BorderStroke(1.dp, Stroke.copy(alpha=.5f))) {
+        val shape = RoundedCornerShape(15.dp)
+        Box(Modifier.then(modifier).iosGlass(shape, theme == "light").clip(shape).clickable(onClick = click)) {
             Row(Modifier.padding(vertical = 11.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, tint = Aqua, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(6.dp))
