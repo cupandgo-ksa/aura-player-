@@ -10,8 +10,9 @@
     </path>
     <!-- Gloss highlight at the top of the glass -->
     <path android:fillColor="#33FFFFFF" android:pathData="M14,26 a34,12 0 1,0 68,0 a34,12 0 1,0 -68,0 Z"/>
-    <!-- Bold white "A" -->
-    <path android:fillColor="#FFFFFF" android:pathData="M48,24 L72,72 L60,72 L48,42 L36,72 L24,72 Z"/>
-    <!-- Play triangle in the counter of the "A" -->
-    <path android:fillColor="#0B2B3A" android:pathData="M44,55 L55,62 L44,69 Z"/>
+    <!-- Bold white "A" with a real counter hole (evenOdd) and a notch between the legs -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M48,24 L72,72 L24,72 Z M48,36 L60,54 L36,54 Z M48,58 L58,72 L38,72 Z"/>
+    <!-- White play triangle inside the counter of the "A" -->
+    <path android:fillColor="#FFFFFF" android:pathData="M46,42 L52,46.5 L46,51 Z"/>
 </vector>

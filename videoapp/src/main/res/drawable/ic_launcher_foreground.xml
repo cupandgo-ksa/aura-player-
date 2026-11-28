@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- A PLAYER launcher foreground: the generated logo as a vector —
+         frosted-glass aqua squircle, bold white "A" with a play triangle.
+         The squircle is inset to the 66dp adaptive-icon safe zone (21..87)
+         so launchers never clip its corners. -->
+    <path android:pathData="M37,21 H71 Q87,21 87,37 V71 Q87,87 71,87 H37 Q21,87 21,71 V37 Q21,21 37,21 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startColor="#8FE9FF" android:centerColor="#1E9DC4" android:endColor="#0A2E3F" android:angle="135" android:type="linear"/>
+        </aapt:attr>
+    </path>
+    <!-- Gloss highlight at the top of the glass -->
+    <path android:fillColor="#33FFFFFF" android:pathData="M28.5,37.5 a25.5,9 0 1,0 51,0 a25.5,9 0 1,0 -51,0 Z"/>
+    <!-- Bold white "A" with a real counter hole (evenOdd) and a notch between the legs -->
+    <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+        android:pathData="M54,32 L72,78 L36,78 Z M54,44 L63,60 L45,60 Z M54,64 L62,78 L46,78 Z"/>
+    <!-- White play triangle inside the counter of the "A" -->
+    <path android:fillColor="#FFFFFF" android:pathData="M52.5,48.5 L57,52 L52.5,55.5 Z"/>
+</vector>

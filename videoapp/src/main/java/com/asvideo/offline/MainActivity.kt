@@ -30,6 +30,10 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -51,6 +55,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -64,12 +69,14 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
@@ -95,16 +102,20 @@ import kotlinx.coroutines.withContext
 private val Ink = Color(0xFFEAF7F7)
 private val Muted = Color(0xFF9DB7C0)
 private val Aqua = Color(0xFF73D8FF)
+private val Violet = Color(0xFF8B7CFF)
+private val Pink = Color(0xFFFF7AC6)
 private val Card = Color(0x99263F4A)
 private val Stroke = Color(0x558CB8BC)
 private val Dark = Color(0xFF0D2029)
 
-data class VideoEntry(val uri: Uri, val name: String, val folder: String, val duration: Long, val size: Long, val date: Long)
+data class VideoEntry(val uri: Uri, val name: String, val folder: String, val duration: Long, val size: Long, val date: Long, val album: String = "", val artist: String = "")
+
+private data class PlayOption(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector, val active: Boolean, val action: () -> Unit)
 
 class MainActivity : ComponentActivity() {
-    private val Ink get() = if (theme == "light") Color(0xFF07111D) else Color(0xFFEAF7F7)
+    private val Ink get() = if (effectiveTheme == "light") Color(0xFF07111D) else Color(0xFFEAF7F7)
     private val Muted get() = Ink.copy(alpha = .57f)
-    private val Card get() = if (theme == "light") Color.White.copy(alpha = .62f) else Color.White.copy(alpha = .105f)
+    private val Card get() = if (effectiveTheme == "light") Color.White.copy(alpha = .62f) else Color.White.copy(alpha = .105f)
     private val library = mutableStateListOf<VideoEntry>()
     private var controller by mutableStateOf<MediaController?>(null)
     private var selected by mutableStateOf<VideoEntry?>(null)
@@ -124,6 +135,115 @@ class MainActivity : ComponentActivity() {
     private var subtitleUri: Uri? = null
     private var favorites by mutableStateOf<Set<String>>(emptySet())
     private var theme by mutableStateOf("dark")
+    private var effectiveTheme by mutableStateOf("dark")
+    private var meshAccent by mutableStateOf("aqua")
+    private var visualFilter by mutableStateOf("Original")
+    private var abA by mutableLongStateOf(-1L)
+    private var abB by mutableLongStateOf(-1L)
+    private var muted by mutableStateOf(false)
+    private var volumeBeforeMute by mutableIntStateOf(-1)
+    private var drawerOpen by mutableStateOf(false)
+    private val audioLibrary = mutableStateListOf<VideoEntry>()
+    private val srtCache = mutableStateMapOf<String, Boolean>()
+    private var audioJob: Job? = null
+
+    // "auto" follows the phone's day/night setting; everything else renders
+    // the resolved theme so the UI never has to know about "auto".
+    private fun resolveTheme(pref: String): String {
+        if (pref != "auto") return pref
+        val night = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        return if (night == android.content.res.Configuration.UI_MODE_NIGHT_YES) "dark" else "light"
+    }
+
+    private fun themeName(value: String) = when (value) {
+        "auto" -> "Auto mode"
+        "light" -> "Liquid glass · light"
+        "amoled" -> "AMOLED black"
+        else -> "Liquid glass · dark"
+    }
+
+    private fun applyTheme(value: String) { theme = value; prefs.edit().putString("theme", value).apply() }
+
+    // Visual Enhancer presets are tint overlays on the video surface: a real
+    // visible colour cast (warm / cool / bright), not a DSP filter.
+    private fun visualTint(name: String): Color = when (name) {
+        "HDR" -> Color(0xFFEAF6FF).copy(.05f)
+        "Clear" -> Color.White.copy(.02f)
+        "Ultra Clear" -> Color.White.copy(.06f)
+        "Arctic Blue" -> Color(0xFF4DA6FF).copy(.10f)
+        "Warm Glow" -> Color(0xFFFFB347).copy(.12f)
+        else -> Color.Transparent
+    }
+
+    private fun isRecent(entry: VideoEntry) = entry.date > 0 && entry.date > System.currentTimeMillis() / 1000 - 7 * 24 * 3600
+
+    private fun cycleAbRepeat() {
+        val at = position
+        when {
+            abA < 0 -> abA = at
+            abB < 0 -> if (at > abA) abB = at
+            else -> { abA = -1L; abB = -1L }
+        }
+    }
+
+    private fun abLabel() = when { abA < 0 -> "AB Repeat"; abB < 0 -> "A set · Tap for B"; else -> "AB Repeat On" }
+
+    private fun toggleMute() {
+        if (muted) {
+            if (volumeBeforeMute >= 0) audio.setStreamVolume(AudioManager.STREAM_MUSIC, volumeBeforeMute, 0)
+            muted = false
+        } else {
+            volumeBeforeMute = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+            muted = true
+        }
+    }
+
+    // SRT badge: probe MediaStore for a same-name .srt/.vtt/.ass sibling file,
+    // cached per URI so each row only queries once.
+    private fun checkSrt(video: VideoEntry) {
+        val key = video.uri.toString()
+        if (srtCache.containsKey(key)) return
+        srtCache[key] = false
+        lifecycleScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                try {
+                    val stem = video.name.substringBeforeLast('.')
+                    val uri = MediaStore.Files.getContentUri("external")
+                    val sel = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+                    listOf("srt", "vtt", "ass").any { ext ->
+                        contentResolver.query(uri, arrayOf(MediaStore.MediaColumns._ID), sel, arrayOf("$stem.$ext"), null)?.use { it.moveToFirst() } == true
+                    }
+                } catch (_: Exception) { false }
+            }
+            srtCache[key] = found
+        }
+    }
+
+    private fun scanAudio() {
+        audioJob?.cancel()
+        audioJob = lifecycleScope.launch {
+            val found = withContext(Dispatchers.IO) {
+                val result = mutableListOf<VideoEntry>()
+                val columns = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.DISPLAY_NAME,
+                    MediaStore.Audio.Media.ALBUM, MediaStore.Audio.Media.ARTIST,
+                    MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.SIZE, MediaStore.Audio.Media.DATE_ADDED,
+                    MediaStore.Audio.Media.BUCKET_DISPLAY_NAME)
+                try {
+                    contentResolver.query(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, columns, null, null, MediaStore.Audio.Media.DATE_ADDED + " DESC")?.use { c ->
+                        while (c.moveToNext()) {
+                            val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, c.getLong(0))
+                            result.add(VideoEntry(uri, c.getString(1) ?: "Song", c.getString(7) ?: "Music",
+                                c.getLong(4), c.getLong(5), c.getLong(6), album = c.getString(2) ?: "Unknown album", artist = c.getString(3) ?: "Unknown artist"))
+                        }
+                    }
+                } catch (e: Exception) { Log.w("ASVideo", "Audio scan", e) }
+                result
+            }
+            audioLibrary.clear(); audioLibrary.addAll(found)
+            Log.d("ASVideoTest", "AUDIO_SCAN:" + found.size)
+        }
+    }
     private var subtitleSize by mutableFloatStateOf(.0533f)
     private var subtitleYellow by mutableStateOf(false)
     private var subtitleDelay by mutableIntStateOf(0)
@@ -180,7 +300,7 @@ class MainActivity : ComponentActivity() {
     private var pendingVideo: VideoEntry? = null
     private val audio by lazy { getSystemService(AUDIO_SERVICE) as AudioManager }
 
-    private val permission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { scanVideos() }
+    private val permission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { scanVideos(); scanAudio() }
     private val pickVideo = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
@@ -204,10 +324,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = android.graphics.Color.rgb(13,32,41)
-        window.navigationBarColor = android.graphics.Color.rgb(13,32,41)
+        // Edge-to-edge so the liquid-glass mesh shows behind the system bars.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
         favorites = prefs.getStringSet("favorites", emptySet()).orEmpty().toSet()
         theme = prefs.getString("theme", "dark") ?: "dark"
+        meshAccent = prefs.getString("meshAccent", "aqua") ?: "aqua"
+        visualFilter = prefs.getString("visualFilter", "Original") ?: "Original"
+        effectiveTheme = resolveTheme(theme)
         backgroundAudio = prefs.getBoolean("backgroundAudio", true)
         subtitleSize = prefs.getFloat("subtitleSize", .0533f)
         subtitleYellow = prefs.getBoolean("subtitleYellow", false)
@@ -216,7 +341,7 @@ class MainActivity : ComponentActivity() {
         contentResolver.registerContentObserver(Uri.parse("content://media"), true, mediaObserver)
         connect()
         requestLibraryPermission()
-        setContent { MaterialTheme(colorScheme = if (theme == "light") lightColorScheme(primary = Color(0xFF168BB5), onSurface = Ink, surface = Color(0xFFF0F8FF)) else darkColorScheme(primary = Aqua, onSurface = Ink, surface = Dark)) { App() } }
+        setContent { MaterialTheme(colorScheme = if (effectiveTheme == "light") lightColorScheme(primary = Color(0xFF168BB5), onSurface = Ink, surface = Color(0xFFF0F8FF)) else darkColorScheme(primary = Aqua, onSurface = Ink, surface = Dark)) { App() } }
         intent?.let(::handleOpenIntent)
         lifecycleScope.launch {
             while (isActive) {
@@ -224,6 +349,7 @@ class MainActivity : ComponentActivity() {
                     position = p.currentPosition.coerceAtLeast(0)
                     duration = p.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: 0L
                     playing = p.isPlaying
+                    if (abA >= 0 && abB > abA && p.isPlaying && position >= abB) p.seekTo(abA)
                     if (p.isPlaying && position > 1000 && !privatePlaying && System.currentTimeMillis() - lastResumeSave > 5000) {
                         saveResume(); lastResumeSave = System.currentTimeMillis()
                     }
@@ -354,15 +480,15 @@ class MainActivity : ComponentActivity() {
 
     private fun requestLibraryPermission() {
         val required = if (Build.VERSION.SDK_INT >= 34)
-            arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-        else if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_VIDEO)
+            arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED, Manifest.permission.READ_MEDIA_AUDIO)
+        else if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.READ_MEDIA_AUDIO)
         else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         val fullPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
         val partialPermission = Build.VERSION.SDK_INT >= 34 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
         if (ContextCompat.checkSelfPermission(this, fullPermission) != PackageManager.PERMISSION_GRANTED && !partialPermission)
             permission.launch(required)
-        else scanVideos()
+        else { scanVideos(); scanAudio() }
     }
 
     private fun scanVideos() {
@@ -411,7 +537,7 @@ class MainActivity : ComponentActivity() {
         saveResume()
         if (privatePlaying) { controller?.stop(); privatePlaying = false; vault.clearCache(); window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
         selected = video; playerOpen = true; controlsVisible = true; locked = false; subtitleUri = null; originalSubtitle = null; subtitleDelay = 0
-        playbackError = ""; zoom = 1f
+        playbackError = ""; zoom = 1f; abA = -1L; abB = -1L
         prefs.edit().putLong("watched_" + video.uri, System.currentTimeMillis()).apply()
         val p = controller ?: run { pendingVideo = video; return }
         val list = (library.toList() + video).distinctBy { it.uri }
@@ -530,12 +656,12 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val full = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Manifest.permission.READ_EXTERNAL_STORAGE
         val partial = Build.VERSION.SDK_INT >= 34 && ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
-        if (ContextCompat.checkSelfPermission(this, full) == PackageManager.PERMISSION_GRANTED || partial) scanVideos()
+        if (ContextCompat.checkSelfPermission(this, full) == PackageManager.PERMISSION_GRANTED || partial) { scanVideos(); scanAudio() }
     }
 
     override fun onDestroy() {
         contentResolver.unregisterContentObserver(mediaObserver)
-        refreshJob?.cancel(); scanJob?.cancel()
+        refreshJob?.cancel(); scanJob?.cancel(); audioJob?.cancel()
         saveResume()
         sleepJob?.cancel()
         controller?.removeListener(playerListener)
@@ -544,8 +670,11 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable private fun App() {
-        BackHandler(playerOpen || dialog.isNotEmpty()) {
+        val systemDark = isSystemInDarkTheme()
+        LaunchedEffect(theme, systemDark) { effectiveTheme = resolveTheme(theme) }
+        BackHandler(playerOpen || dialog.isNotEmpty() || drawerOpen) {
             when {
+                drawerOpen -> drawerOpen = false
                 dialog.isNotEmpty() -> dialog = ""
                 locked -> locked = false
                 fullscreen -> toggleFullscreen()
@@ -555,15 +684,16 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(controlsVisible, playing, locked, gestureText) {
             if (controlsVisible && playing && !locked && gestureText.isEmpty()) { delay(4000); controlsVisible = false }
         }
-        val background = when (theme) {
-            "light" -> listOf(Color(0xFFDFF7FF), Color(0xFFF8FBFF), Color(0xFFE9EEFF))
-            "amoled" -> listOf(Color.Black, Color.Black)
-            else -> listOf(Color(0xFF17364E), Color(0xFF070B12), Color(0xFF17152A))
-        }
         CompositionLocalProvider(LocalContentColor provides Ink) {
-        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(background))) {
+        Box(Modifier.fillMaxSize()) {
+            MeshBackground()
             AnimatedContent(targetState = playerOpen, transitionSpec = { fadeIn() togetherWith fadeOut() }, label = "screen") { open ->
                 if (open) PlayerScreen() else LibraryScreen()
+            }
+            androidx.compose.animation.AnimatedVisibility(visible = drawerOpen,
+                enter = fadeIn() + slideInHorizontally { it },
+                exit = fadeOut() + slideOutHorizontally { it }) {
+                GlassDrawer()
             }
             if (dialog.isNotEmpty()) Options()
             if (playbackError.isNotEmpty()) AlertDialog(onDismissRequest = { playbackError = "" },
@@ -575,88 +705,293 @@ class MainActivity : ComponentActivity() {
 
     @Composable private fun LibraryScreen() {
         var query by remember { mutableStateOf("") }
-        var tab by remember { mutableStateOf("All") }
+        var section by remember { mutableStateOf("Video") }
+        var videoTab by remember { mutableStateOf("All") }
+        var musicTab by remember { mutableStateOf("Songs") }
         var sort by remember { mutableStateOf("Recent") }
-        val filtered = library.filter {
-            it.name.contains(query, true) || it.folder.contains(query, true)
-        }.let { list ->
-            when (tab) {
-                "Favorites" -> list.filter { favorites.contains(it.uri.toString()) }
-                "History" -> list.filter { prefs.getLong("watched_" + it.uri, 0) > 0 }.sortedByDescending { prefs.getLong("watched_" + it.uri, 0) }
-                else -> list
-            }
-        }.let { list ->
-            when (sort) {
-                "Name" -> list.sortedBy { it.name.lowercase() }
-                "Duration" -> list.sortedByDescending { it.duration }
-                else -> if (tab == "History") list else list.sortedByDescending { it.date }
-            }
-        }
+        Box(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp)) {
             Spacer(Modifier.height(24.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(43.dp).iosGlass(RoundedCornerShape(15.dp), theme == "light").background(Aqua.copy(alpha = .18f), RoundedCornerShape(15.dp)), contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.PlayCircle, null, tint = Aqua, modifier = Modifier.size(28.dp))
+                Box(Modifier.size(46.dp).shadow(12.dp, RoundedCornerShape(16.dp), spotColor = Aqua.copy(alpha = .45f))
+                    .background(Brush.linearGradient(listOf(Aqua, Violet)), RoundedCornerShape(16.dp)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.PlayCircle, null, tint = Color.White, modifier = Modifier.size(28.dp))
                 }
                 Spacer(Modifier.width(11.dp))
                 Column(Modifier.weight(1f)) {
                     Text("A PLAYER", color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
                     Text("YOUR OFFLINE CINEMA", color = Muted, fontSize = 10.sp, letterSpacing = 1.4.sp)
                 }
+                CircleButton(Icons.Default.Menu, "Menu") { drawerOpen = true }
+                Spacer(Modifier.width(6.dp))
                 CircleButton(Icons.Default.Settings, "Settings") { dialog = "settings" }
                 Spacer(Modifier.width(6.dp))
                 CircleButton(Icons.Default.Add, "Open video") { pickVideo.launch(arrayOf("video/*")) }
             }
             Spacer(Modifier.height(33.dp))
-            Text("Your moments,\nbeautifully played.", color = Ink, fontSize = 32.sp, lineHeight = 37.sp, fontWeight = FontWeight.SemiBold)
+            val headline = when (section) {
+                "Music" -> "Your music," to "always with you."
+                "Playlist" -> "Your playlists," to "saved for later."
+                else -> "Your moments," to "beautifully played."
+            }
+            Text(headline.first, color = Ink, fontSize = 36.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold)
+            Text(headline.second, style = TextStyle(brush = Brush.linearGradient(listOf(Aqua, Violet, Pink)),
+                fontSize = 36.sp, lineHeight = 40.sp, fontWeight = FontWeight.Bold))
             Spacer(Modifier.height(20.dp))
             Glass {
                 Row(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 15.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Search, null, tint = Muted)
+                    Box(Modifier.size(30.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), CircleShape), contentAlignment = Alignment.Center) {
+                        Icon(Icons.Default.Search, null, tint = Color.White, modifier = Modifier.size(17.dp))
+                    }
                     Spacer(Modifier.width(10.dp))
                     TextField(value = query, onValueChange = { query = it }, modifier = Modifier.weight(1f),
-                        singleLine = true, placeholder = { Text("Search videos or folders", fontSize = 14.sp, color = Muted) },
+                        singleLine = true, placeholder = { Text(when (section) {
+                            "Music" -> "Search songs, albums, artists"
+                            "Playlist" -> "Search favorites & history"
+                            else -> "Search videos or folders" }, fontSize = 14.sp, color = Muted) },
                         colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
                             focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, focusedTextColor = Ink, cursorColor = Aqua))
                 }
             }
             Spacer(Modifier.height(22.dp))
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("All", "Folders", "Favorites", "History").forEach { name ->
-                    Pill(name, tab == name) { tab = name }
-                }
+            when (section) {
+                "Music" -> MusicLibraryContent(query, musicTab) { musicTab = it }
+                "Playlist" -> PlaylistContent(query)
+                else -> VideoLibraryContent(query, videoTab, { videoTab = it }, sort) { sort = it }
             }
-            Spacer(Modifier.height(19.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(when (tab) { "Favorites" -> "Favorites"; "Folders" -> "Folders"; else -> "Local videos" },
-                    color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                TextButton(onClick = { sort = when (sort) { "Recent" -> "Name"; "Name" -> "Duration"; else -> "Recent" } }) {
-                    Icon(Icons.Default.Sort, null, tint = Aqua, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(sort, color = Aqua, fontSize = 12.sp)
-                }
+        }
+            FloatingTabBar(section) { section = it }
+        }
+    }
+
+    // Video section: filter chips (Privacy / All Videos / Folders / Downloader),
+    // folder count + sort, then videos or expandable glass folder rows.
+    @Composable private fun VideoLibraryContent(query: String, videoTab: String, onVideoTab: (String) -> Unit, sort: String, onSort: (String) -> Unit) {
+        val filtered = library.filter {
+            it.name.contains(query, true) || it.folder.contains(query, true)
+        }.let { list ->
+            when (sort) {
+                "Name" -> list.sortedBy { it.name.lowercase() }
+                "Duration" -> list.sortedByDescending { it.duration }
+                else -> list.sortedByDescending { it.date }
             }
-            LazyColumn(contentPadding = PaddingValues(bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                if (tab == "Folders") {
-                    val groups = filtered.groupBy { it.folder }
-                    if (groups.isEmpty()) item { EmptyLibrary() }
-                    groups.forEach { (name, videos) ->
-                        item(key = name) {
-                            var expanded by remember { mutableStateOf(false) }
-                            Glass {
-                                Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(17.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Default.FolderOpen, null, tint = Aqua)
-                                    Spacer(Modifier.width(12.dp))
-                                    Text(name, color = Ink, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(videos.size.toString(), color = Muted, fontSize = 12.sp)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip("Privacy", Icons.Default.Lock, false) { openVault() }
+            FilterChip("All Videos", Icons.Default.VideoLibrary, videoTab == "All") { onVideoTab("All") }
+            FilterChip("Folders", Icons.Default.FolderOpen, videoTab == "Folders") { onVideoTab("Folders") }
+            FilterChip("Downloader", Icons.Default.Download, false) { pickVideo.launch(arrayOf("video/*")) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (videoTab == "Folders") filtered.groupBy { it.folder }.size.toString() + " FOLDERS" else "Local videos",
+                color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { onSort(when (sort) { "Recent" -> "Name"; "Name" -> "Duration"; else -> "Recent" }) }) {
+                Icon(Icons.Default.Sort, null, tint = Aqua, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(sort, color = Aqua, fontSize = 12.sp)
+            }
+        }
+        LazyColumn(contentPadding = PaddingValues(bottom = 118.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            if (videoTab == "Folders") {
+                val groups = filtered.groupBy { it.folder }
+                if (groups.isEmpty()) item { EmptyLibrary() }
+                groups.forEach { (name, videos) ->
+                    item(key = name) {
+                        var expanded by remember { mutableStateOf(false) }
+                        Glass {
+                            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(44.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Default.FolderOpen, null, tint = Color.White, modifier = Modifier.size(23.dp))
                                 }
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(name, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(videos.size.toString() + " videos", color = Muted, fontSize = 11.sp)
+                                }
+                                if (videos.any { isRecent(it) }) NewBadge()
+                                Spacer(Modifier.width(8.dp))
+                                Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null, tint = Muted, modifier = Modifier.size(20.dp))
                             }
-                            if (expanded) videos.forEach { VideoRow(it, favorites.contains(it.uri.toString())) }
+                        }
+                        if (expanded) videos.forEach { VideoRow(it, favorites.contains(it.uri.toString())) }
+                    }
+                }
+            } else {
+                if (filtered.isEmpty()) item { EmptyLibrary() }
+                items(filtered, key = { it.uri.toString() }) { item -> VideoRow(item, favorites.contains(item.uri.toString())) }
+            }
+        }
+    }
+
+    @Composable private fun FilterChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, click: () -> Unit) {
+        val shape = RoundedCornerShape(20.dp)
+        Box(Modifier.iosGlass(shape, effectiveTheme == "light").clip(shape).clickable(onClick = click)
+            .then(if (active) Modifier.background(Brush.linearGradient(listOf(Aqua.copy(.55f), Violet.copy(.55f))), shape) else Modifier)
+            .padding(horizontal = 14.dp, vertical = 9.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(icon, null, tint = if (active) Color.White else Aqua, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(label, color = if (active) Color.White else Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+
+    @Composable private fun NewBadge() {
+        Box(Modifier.background(Brush.linearGradient(listOf(Color(0xFFFF5A5A), Color(0xFFFF2E63))), RoundedCornerShape(8.dp)).padding(horizontal = 7.dp, vertical = 3.dp)) {
+            Text("NEW", color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    @Composable private fun SrtBadge() {
+        Box(Modifier.border(1.dp, Color(0xFF7EE787).copy(alpha = .8f), RoundedCornerShape(8.dp)).padding(horizontal = 7.dp, vertical = 3.dp)) {
+            Text("SRT", color = Color(0xFF7EE787), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    // Music tab: SONGS / FOLDERS / ALBUMS / ARTISTS over the device audio
+    // library, played through the same player as videos.
+    @Composable private fun MusicLibraryContent(query: String, musicTab: String, onMusicTab: (String) -> Unit) {
+        val filtered = audioLibrary.filter {
+            it.name.contains(query, true) || it.artist.contains(query, true) || it.album.contains(query, true) || it.folder.contains(query, true)
+        }
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("Songs", "Folders", "Albums", "Artists").forEach { name ->
+                Pill(name, musicTab == name) { onMusicTab(name) }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        LazyColumn(contentPadding = PaddingValues(bottom = 118.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            when (musicTab) {
+                "Songs" -> {
+                    if (filtered.isEmpty()) item { EmptyMusic() }
+                    items(filtered, key = { it.uri.toString() }) { song -> SongRow(song) }
+                }
+                "Folders" -> {
+                    val groups = filtered.groupBy { it.folder }
+                    if (groups.isEmpty()) item { EmptyMusic() }
+                    groups.forEach { (name, songs) ->
+                        item(key = "folder:$name") { MusicGroup(name, songs, listOf(Violet, Pink)) }
+                    }
+                }
+                "Albums" -> {
+                    val groups = filtered.groupBy { it.album.ifEmpty { "Unknown album" } }
+                    if (groups.isEmpty()) item { EmptyMusic() }
+                    groups.forEach { (name, songs) ->
+                        item(key = "album:$name") { MusicGroup(name, songs, listOf(Aqua, Violet)) }
+                    }
+                }
+                else -> {
+                    val groups = filtered.groupBy { it.artist.ifEmpty { "Unknown artist" } }
+                    if (groups.isEmpty()) item { EmptyMusic() }
+                    groups.forEach { (name, songs) ->
+                        item(key = "artist:$name") { MusicGroup(name, songs, listOf(Pink, Aqua)) }
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable private fun MusicGroup(name: String, songs: List<VideoEntry>, colors: List<Color>) {
+        var expanded by remember { mutableStateOf(false) }
+        Glass {
+            Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(44.dp).background(Brush.linearGradient(colors), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.FolderOpen, null, tint = Color.White, modifier = Modifier.size(23.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(name, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(songs.size.toString() + " songs", color = Muted, fontSize = 11.sp)
+                }
+                Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown, null, tint = Muted, modifier = Modifier.size(20.dp))
+            }
+        }
+        if (expanded) songs.forEach { SongRow(it) }
+    }
+
+    @Composable private fun SongRow(song: VideoEntry) {
+        val isFav = favorites.contains(song.uri.toString())
+        Glass {
+            Row(Modifier.fillMaxWidth().clickable { playVideo(song) }.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(48.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), RoundedCornerShape(13.dp)), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.MusicNote, null, tint = Color.White, modifier = Modifier.size(24.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(song.name.substringBeforeLast('.'), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    Text((song.artist.ifEmpty { "Unknown artist" }) + " · " + time(song.duration), color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                IconButton(onClick = { toggleFavorite(song) }, modifier = Modifier.size(36.dp)) {
+                    Icon(if (isFav) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Favorite",
+                        tint = if (isFav) Color(0xFFF49C9E) else Muted, modifier = Modifier.size(20.dp))
+                }
+            }
+        }
+    }
+
+    @Composable private fun EmptyMusic() {
+        Column(Modifier.fillMaxWidth().padding(top = 55.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Default.MusicNote, null, tint = Aqua.copy(alpha = .7f), modifier = Modifier.size(46.dp))
+            Spacer(Modifier.height(12.dp))
+            Text("No music found", color = Ink)
+            Spacer(Modifier.height(6.dp))
+            Text("Allow audio access or add songs to your device", color = Muted, fontSize = 12.sp)
+        }
+    }
+
+    // Playlist tab: Favorites and History, videos and songs together.
+    @Composable private fun PlaylistContent(query: String) {
+        val all = library + audioLibrary
+        val favs = all.filter { favorites.contains(it.uri.toString()) }.filter { it.name.contains(query, true) }
+        val hist = all.filter { prefs.getLong("watched_" + it.uri, 0) > 0 }
+            .sortedByDescending { prefs.getLong("watched_" + it.uri, 0) }
+            .filter { it.name.contains(query, true) }
+        LazyColumn(contentPadding = PaddingValues(bottom = 118.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+            item {
+                Text("Favorites", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp, bottom = 6.dp))
+            }
+            if (favs.isEmpty()) item {
+                Text("Nothing saved yet — tap the heart on any video or song.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 10.dp))
+            }
+            items(favs, key = { it.uri.toString() }) { entry ->
+                if (audioLibrary.any { it.uri == entry.uri }) SongRow(entry) else VideoRow(entry, true)
+            }
+            item {
+                Text("History", color = Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
+            }
+            if (hist.isEmpty()) item {
+                Text("Videos and songs you play will show up here.", color = Muted, fontSize = 12.sp)
+            }
+            items(hist, key = { it.uri.toString() }) { entry ->
+                if (audioLibrary.any { it.uri == entry.uri }) SongRow(entry) else VideoRow(entry, favorites.contains(entry.uri.toString()))
+            }
+        }
+    }
+
+    // Floating iOS-style glass tab bar, pinned above the bottom edge:
+    // Video / Music / Playlist, active tab a gradient pill.
+    @Composable private fun FloatingTabBar(section: String, onSection: (String) -> Unit) {
+        val items = listOf(
+            "Video" to Icons.Default.Movie,
+            "Music" to Icons.Default.MusicNote,
+            "Playlist" to Icons.Default.PlaylistPlay
+        )
+        Box(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 20.dp, vertical = 14.dp), contentAlignment = Alignment.Center) {
+            Row(Modifier.iosGlass(RoundedCornerShape(28.dp), effectiveTheme == "light").padding(horizontal = 8.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly) {
+                items.forEach { (name, icon) ->
+                    val active = section == name
+                    Box(Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable { onSection(name) }
+                        .then(if (active) Modifier.background(Brush.linearGradient(listOf(Aqua.copy(.55f), Violet.copy(.55f))), RoundedCornerShape(20.dp)) else Modifier)
+                        .padding(vertical = 9.dp), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(icon, name, tint = if (active) Color.White else Muted, modifier = Modifier.size(21.dp))
+                            Spacer(Modifier.height(2.dp))
+                            Text(name, color = if (active) Color.White else Muted, fontSize = 10.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
                         }
                     }
-                } else {
-                    if (filtered.isEmpty()) item { EmptyLibrary() }
-                    items(filtered, key = { it.uri.toString() }) { item -> VideoRow(item, favorites.contains(item.uri.toString())) }
                 }
             }
         }
@@ -676,15 +1011,28 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable private fun VideoRow(video: VideoEntry, favorite: Boolean) {
+        LaunchedEffect(video.uri) { checkSrt(video) }
         Glass {
             Row(Modifier.fillMaxWidth().clickable { playVideo(video) }.padding(9.dp), verticalAlignment = Alignment.CenterVertically) {
-                VideoThumb(video, Modifier.width(92.dp).height(62.dp).clip(RoundedCornerShape(13.dp)))
+                Box(Modifier.width(92.dp).height(62.dp).clip(RoundedCornerShape(13.dp))
+                    .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(.5f), Color.White.copy(.08f))), RoundedCornerShape(13.dp))) {
+                    VideoThumb(video, Modifier.fillMaxSize())
+                    Box(Modifier.align(Alignment.BottomEnd).padding(4.dp)
+                        .background(Color.Black.copy(.55f), RoundedCornerShape(7.dp)).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                        Text(time(video.duration), color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(video.name.substringBeforeLast('.'), color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 17.sp)
+                    Text(video.name.substringBeforeLast('.'), color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 18.sp)
                     Spacer(Modifier.height(5.dp))
-                    Text(video.folder + "  ·  " + time(video.duration), color = Muted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(video.folder, color = Muted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false))
+                        if (isRecent(video)) { Spacer(Modifier.width(6.dp)); NewBadge() }
+                        if (srtCache[video.uri.toString()] == true) { Spacer(Modifier.width(6.dp)); SrtBadge() }
+                    }
                 }
                 IconButton(onClick = { toggleFavorite(video) }, modifier = Modifier.size(36.dp)) {
                     Icon(if (favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, "Favorite",
@@ -731,12 +1079,14 @@ class MainActivity : ComponentActivity() {
     @Composable private fun PlayerScreen() {
         val p = controller
         val video = selected
+        val topRowScroll = rememberScrollState()
         Column(Modifier.fillMaxSize().then(if (!fullscreen && !pip) Modifier.statusBarsPadding().navigationBarsPadding() else Modifier)) {
             if (!fullscreen && !pip) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     CircleButton(Icons.Default.KeyboardArrowDown, "Back") { closePlayer() }
                     Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("NOW PLAYING", color = Aqua, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                        Text("NOW PLAYING", style = TextStyle(brush = Brush.linearGradient(listOf(Aqua, Violet)),
+                            fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp))
                         Text("A PLAYER", color = Muted, fontSize = 12.sp)
                     }
                     CircleButton(Icons.Default.MoreVert, "More options") { dialog = "more" }
@@ -756,6 +1106,7 @@ class MainActivity : ComponentActivity() {
                             CaptionStyleCompat.EDGE_TYPE_OUTLINE, android.graphics.Color.BLACK, null))
                     }
                 }, modifier = Modifier.fillMaxSize().clipToBounds().graphicsLayer { scaleX = zoom; scaleY = zoom })
+                if (visualFilter != "Original") Box(Modifier.fillMaxSize().background(visualTint(visualFilter)))
                 if (loading) CircularProgressIndicator(Modifier.align(Alignment.Center).size(38.dp), color = Aqua)
                 if (!pip) {
                     var dragStartX by remember { mutableFloatStateOf(0f) }
@@ -819,7 +1170,7 @@ class MainActivity : ComponentActivity() {
                                 gestureText = ""
                             }
                         })
-                    if (gestureText.isNotEmpty()) Box(Modifier.align(Alignment.Center).iosGlass(RoundedCornerShape(20.dp), theme == "light").padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    if (gestureText.isNotEmpty()) Box(Modifier.align(Alignment.Center).iosGlass(RoundedCornerShape(20.dp), effectiveTheme == "light").padding(horizontal = 16.dp, vertical = 12.dp)) {
                         Text(gestureText, color = Ink, fontSize = 13.sp)
                     }
                     Crossfade(targetState = controlsVisible || locked, modifier = Modifier.fillMaxSize(), label = "videoControls") { visible ->
@@ -827,6 +1178,24 @@ class MainActivity : ComponentActivity() {
                             CircleButton(if (locked) Icons.Default.LockOpen else Icons.Default.Lock, if (locked) "Unlock" else "Lock",
                                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) { locked = !locked; controlsVisible = !locked }
                             if (!locked) {
+                                if (fullscreen) {
+                                    // Floating glass quick row (XPlayer-style player controls):
+                                    // Night Mode, AB Repeat, Pop-up Play, Equalizer, Landscape,
+                                    // Mute, Background Play, Speed.
+                                    Row(Modifier.align(Alignment.TopCenter).padding(top = 10.dp).horizontalScroll(topRowScroll),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        CircleButton(Icons.Default.DarkMode, "Night mode") { theme = if (effectiveTheme == "dark") "light" else "dark"; prefs.edit().putString("theme", theme).apply() }
+                                        CircleButton(Icons.Default.Repeat, abLabel(), selected = abA >= 0) { cycleAbRepeat() }
+                                        CircleButton(Icons.Default.PictureInPictureAlt, "Pop-up play") { enterPip() }
+                                        CircleButton(Icons.Default.Tune, "Equalizer") { dialog = "sound" }
+                                        CircleButton(Icons.Default.FullscreenExit, "Exit fullscreen") { toggleFullscreen() }
+                                        CircleButton(if (muted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, "Mute") { toggleMute() }
+                                        CircleButton(Icons.Default.Headphones, "Background play", selected = backgroundAudio) {
+                                            backgroundAudio = !backgroundAudio; prefs.edit().putBoolean("backgroundAudio", backgroundAudio).apply()
+                                        }
+                                        CircleButton(Icons.Default.Speed, "Speed") { dialog = "speed" }
+                                    }
+                                }
                                 Row(Modifier.align(Alignment.Center), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                                     CircleButton(Icons.Default.Replay10, "Back ten seconds") { p?.seekTo((p.currentPosition - 10000).coerceAtLeast(0)) }
                                     CircleButton(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", big = true) {
@@ -835,7 +1204,7 @@ class MainActivity : ComponentActivity() {
                                     CircleButton(Icons.Default.Forward10, "Forward ten seconds") { p?.seekTo(p.currentPosition + 10000) }
                                 }
                                 Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
-                                    .iosGlass(RoundedCornerShape(22.dp), theme == "light").padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                    .iosGlass(RoundedCornerShape(22.dp), effectiveTheme == "light").padding(horizontal = 12.dp, vertical = 8.dp)) {
                                 Column(Modifier.fillMaxWidth()) {
                                     if (fullscreen) {
                                         Slider(value = (if (seekPreview >= 0) seekPreview else position.toFloat()).coerceIn(0f, duration.coerceAtLeast(1).toFloat()),
@@ -853,6 +1222,7 @@ class MainActivity : ComponentActivity() {
                                         CircleButton(Icons.Default.MoreVert, "Options") { dialog = "more" }
                                         CircleButton(Icons.Default.Subtitles, "Subtitles") { dialog = "subtitles" }
                                         CircleButton(Icons.Default.AspectRatio, "Aspect ratio") { dialog = "aspect" }
+                                        CircleButton(Icons.Default.Speed, "Speed") { dialog = "speed" }
                                         CircleButton(if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen, "Fullscreen") { toggleFullscreen() }
                                     }
                                 }
@@ -923,10 +1293,14 @@ class MainActivity : ComponentActivity() {
     @Composable private fun Options() {
         val type = dialog
         androidx.compose.ui.window.Dialog(onDismissRequest = { dialog = "" }) {
-            Column(Modifier.fillMaxWidth().iosGlass(RoundedCornerShape(28.dp), theme == "light")
+            Column(Modifier.fillMaxWidth().iosGlass(RoundedCornerShape(28.dp), effectiveTheme == "light")
                 .verticalScroll(rememberScrollState()).padding(20.dp)) {
+                // iOS sheet handle
+                Box(Modifier.align(Alignment.CenterHorizontally).width(44.dp).height(5.dp)
+                    .background(Brush.linearGradient(listOf(Aqua, Violet, Pink)), RoundedCornerShape(3.dp)))
+                Spacer(Modifier.height(14.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(when (type) { "speed" -> "Playback speed"; "aspect" -> "Video fit"; "tracks" -> "Audio tracks"; "subtitles" -> "Subtitles"; "settings" -> "Settings"; "sound" -> "Sound"; "timer" -> "Sleep timer"; "vault" -> "Private videos"; else -> "Video options" },
+                    Text(when (type) { "speed" -> "Playback speed"; "aspect" -> "Video fit"; "tracks" -> "Audio tracks"; "subtitles" -> "Subtitles"; "settings" -> "Settings"; "sound" -> "Sound"; "timer" -> "Sleep timer"; "vault" -> "Private videos"; "theme" -> "Theme"; "visual" -> "Visual Enhancer"; "stream" -> "Network Stream"; else -> "Play option" },
                         color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     IconButton(onClick = { dialog = "" }) { Icon(Icons.Default.Close, "Close", tint = Muted) }
                 }
@@ -948,9 +1322,7 @@ class MainActivity : ComponentActivity() {
                     }
                     "settings" -> {
                         Text("Appearance", color = Muted, fontSize = 12.sp)
-                        listOf("dark" to "Liquid glass · dark", "light" to "Liquid glass · light", "amoled" to "AMOLED black").forEach { (value, label) ->
-                            OptionRow(label, theme == value) { theme = value; prefs.edit().putString("theme", value).apply() }
-                        }
+                        OptionRow("Theme · " + themeName(theme), false) { dialog = "theme" }
                         OptionRow("Background audio", backgroundAudio) {
                             backgroundAudio = !backgroundAudio; prefs.edit().putBoolean("backgroundAudio", backgroundAudio).apply()
                         }
@@ -959,6 +1331,19 @@ class MainActivity : ComponentActivity() {
                         Text("Developer: Mohammed Ashik", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(top = 16.dp))
                     }
                     "vault" -> {
+                        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.size(72.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), CircleShape), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Fingerprint, null, tint = Color.White, modifier = Modifier.size(36.dp))
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text("Private videos", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 8.dp)) {
+                                repeat(4) { Box(Modifier.size(11.dp).background(Color.White.copy(.35f), CircleShape)) }
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            Text("Unlocked with your phone PIN, password or pattern.", color = Muted, fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.height(12.dp))
                         Text("Encrypted copies protected by your phone screen lock. Import keeps the original video in its current folder.", color = Muted, fontSize = 12.sp)
                         if (vaultBusy) { CircularProgressIndicator(color = Aqua); Text("Please wait…", color = Muted) }
                         else {
@@ -1016,20 +1401,141 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    else -> {
-                        OptionRow("Open another video", false) { dialog = ""; pickVideo.launch(arrayOf("video/*")) }
-                        OptionRow("Choose subtitles", false) { dialog = "subtitles" }
-                        OptionRow("Playback speed", false) { dialog = "speed" }
-                        OptionRow("Video fit", false) { dialog = "aspect" }
-                        OptionRow("Sound / Equalizer", false) { dialog = "sound" }
-                        OptionRow("Audio and subtitle tracks", false) { dialog = "tracks" }
-                        OptionRow("Reset zoom", zoom != 1f) { zoom = 1f; dialog = "" }
-                        OptionRow("Sleep timer", sleepMinutes > 0) { dialog = "timer" }
-                        OptionRow("Night mode", theme == "dark") {
-                            theme = if (theme == "dark") "light" else "dark"
-                            prefs.edit().putString("theme", theme).apply()
+                    "theme" -> {
+                        // Theme picker (XPlayer-style): big preview card, theme
+                        // swatches, wallpaper accents, glass "In use" pill.
+                        Glass {
+                            Column(Modifier.fillMaxWidth().padding(18.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(Modifier.size(84.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), CircleShape), contentAlignment = Alignment.Center) {
+                                    Icon(when (theme) { "auto" -> Icons.Default.BrightnessAuto; "light" -> Icons.Default.LightMode; "amoled" -> Icons.Default.Bedtime; else -> Icons.Default.DarkMode }, null, tint = Color.White, modifier = Modifier.size(40.dp))
+                                }
+                                Spacer(Modifier.height(12.dp))
+                                Text(themeName(theme), color = Ink, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                                Text(if (theme == "auto") "Follows your phone's day / night setting" else "Liquid glass, everywhere", color = Muted, fontSize = 12.sp)
+                                Spacer(Modifier.height(14.dp))
+                                Box(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(16.dp))
+                                    .background(Brush.linearGradient(listOf(Aqua, Violet, Pink)))) {
+                                    Box(Modifier.fillMaxSize().background(Brush.linearGradient(listOf(Color.White.copy(.25f), Color.Transparent))))
+                                }
+                            }
                         }
-                        OptionRow("Settings", false) { dialog = "settings" }
+                        Spacer(Modifier.height(16.dp))
+                        Text("Theme", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            ThemeSwatch("Auto", "auto")
+                            ThemeSwatch("Dark", "dark")
+                            ThemeSwatch("Light", "light")
+                            ThemeSwatch("AMOLED", "amoled")
+                        }
+                        Spacer(Modifier.height(16.dp))
+                        Text("Wallpaper", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            AccentSwatch("Aqua", Color(0xFF2E9BD6), Color(0xFF6D4BD8), "aqua")
+                            AccentSwatch("Aurora", Color(0xFF8B5CF6), Color(0xFFD946EF), "aurora")
+                            AccentSwatch("Sunset", Color(0xFFF97316), Color(0xFFEF4444), "sunset")
+                            AccentSwatch("Forest", Color(0xFF10B981), Color(0xFF14B8A6), "forest")
+                        }
+                        Spacer(Modifier.height(18.dp))
+                        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).clickable { dialog = "" }
+                            .background(Brush.linearGradient(listOf(Aqua.copy(.75f), Violet.copy(.75f))), RoundedCornerShape(24.dp))
+                            .padding(vertical = 13.dp), contentAlignment = Alignment.Center) {
+                            Text("✓ In use · " + themeName(theme), color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        }
+                    }
+                    "visual" -> {
+                        Text("Filter presets tint the video while it plays.", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(12.dp))
+                        val filters = listOf(
+                            "Original" to listOf(Color(0xFF8A9BA8), Color(0xFF3A4A56)),
+                            "HDR" to listOf(Color(0xFFBFE9FF), Color(0xFF3D7BFF)),
+                            "Clear" to listOf(Color(0xFFBFF5D6), Color(0xFF1E9E6A)),
+                            "Ultra Clear" to listOf(Color(0xFFBFF5E6), Color(0xFF00B4A2)),
+                            "Arctic Blue" to listOf(Color(0xFFBFE0FF), Color(0xFF1E5BFF)),
+                            "Warm Glow" to listOf(Color(0xFFFFE3B3), Color(0xFFFF7A1A))
+                        )
+                        filters.chunked(2).forEach { row ->
+                            Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                row.forEach { (name, colors) ->
+                                    val selected = visualFilter == name
+                                    Box(Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).clickable {
+                                        visualFilter = name; prefs.edit().putString("visualFilter", name).apply()
+                                    }
+                                        .then(if (selected) Modifier.border(2.dp, Brush.linearGradient(listOf(Aqua, Violet, Pink)), RoundedCornerShape(20.dp)) else Modifier)
+                                        .background(Brush.linearGradient(colors), RoundedCornerShape(20.dp))
+                                        .padding(12.dp)) {
+                                        Column {
+                                            Box(Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(12.dp))
+                                                .background(Brush.linearGradient(listOf(Color.White.copy(.45f), Color.White.copy(.05f)))))
+                                            Spacer(Modifier.height(8.dp))
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Text(name, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                                if (selected) Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                                if (row.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                    "stream" -> {
+                        var streamUrl by remember { mutableStateOf("") }
+                        Text("Play a video from a link (http, https, rtsp).", color = Muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(12.dp))
+                        Glass {
+                            TextField(value = streamUrl, onValueChange = { streamUrl = it }, modifier = Modifier.fillMaxWidth(),
+                                singleLine = true, placeholder = { Text("https://…", fontSize = 14.sp, color = Muted) },
+                                colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, focusedTextColor = Ink, cursorColor = Aqua))
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).clickable {
+                            val url = streamUrl.trim()
+                            if (url.isNotEmpty()) {
+                                val entry = VideoEntry(Uri.parse(url), url.substringAfterLast('/').ifEmpty { "Network stream" }, "Network stream", 0, 0, System.currentTimeMillis())
+                                if (library.none { it.uri == entry.uri }) library.add(0, entry)
+                                dialog = ""
+                                playVideo(entry)
+                            }
+                        }.background(Brush.linearGradient(listOf(Aqua.copy(.75f), Violet.copy(.75f))), RoundedCornerShape(24.dp)).padding(vertical = 13.dp), contentAlignment = Alignment.Center) {
+                            Text("Play stream", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        }
+                    }
+                    else -> {
+                        // Play option sheet (XPlayer-style): round glass buttons in a grid.
+                        val options = listOf(
+                            PlayOption("Audio Track", Icons.Default.MusicNote, false) { dialog = "tracks" },
+                            PlayOption("Subtitle", Icons.Default.Subtitles, false) { dialog = "subtitles" },
+                            PlayOption("Background", Icons.Default.Headphones, backgroundAudio) {
+                                backgroundAudio = !backgroundAudio; prefs.edit().putBoolean("backgroundAudio", backgroundAudio).apply()
+                            },
+                            PlayOption("Pop-up", Icons.Default.PictureInPictureAlt, false) { dialog = ""; enterPip() },
+                            PlayOption("Favorites", Icons.Default.Favorite, selected?.let { favorites.contains(it.uri.toString()) } == true) { selected?.let { toggleFavorite(it) } },
+                            PlayOption(abLabel(), Icons.Default.Repeat, abA >= 0) { cycleAbRepeat() },
+                            PlayOption("Equalizer", Icons.Default.Tune, false) { dialog = "sound" },
+                            PlayOption("Timer", Icons.Default.Timer, sleepMinutes > 0) { dialog = "timer" },
+                            PlayOption("Visual", Icons.Default.AutoFixHigh, visualFilter != "Original") { dialog = "visual" },
+                            PlayOption("Speed", Icons.Default.Speed, false) { dialog = "speed" },
+                            PlayOption("Video Fit", Icons.Default.AspectRatio, false) { dialog = "aspect" },
+                            PlayOption("Night Mode", Icons.Default.DarkMode, effectiveTheme == "dark") {
+                                theme = if (effectiveTheme == "dark") "light" else "dark"; prefs.edit().putString("theme", theme).apply()
+                            },
+                            PlayOption("Open Video", Icons.Default.FolderOpen, false) { dialog = ""; pickVideo.launch(arrayOf("video/*")) },
+                            PlayOption("Reset Zoom", Icons.Default.ZoomOutMap, zoom != 1f) { zoom = 1f; dialog = "" },
+                            PlayOption("Settings", Icons.Default.Settings, false) { dialog = "settings" }
+                        )
+                        options.chunked(4).forEach { row ->
+                            Row(Modifier.fillMaxWidth().padding(bottom = 10.dp)) {
+                                row.forEach { opt ->
+                                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                                        OptionCircle(opt.label, opt.icon, opt.active, opt.action)
+                                    }
+                                }
+                                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                            }
+                        }
                     }
                 }
             }
@@ -1044,58 +1550,207 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    // iPhone-style liquid glass: translucent fill, specular top edge, gradient
-    // hairline border and a soft drop shadow. Every card, pill, button and
-    // dialog in A PLAYER goes through here so the whole app feels like one
-    // piece of frosted glass.
+    // Theme picker swatch: frosted preview tile, glowing gradient border +
+    // green check when selected.
+    @Composable private fun ThemeSwatch(label: String, value: String) {
+        val selected = theme == value
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(62.dp).clip(RoundedCornerShape(18.dp)).clickable { applyTheme(value) }
+                .then(if (selected) Modifier.border(2.dp, Brush.linearGradient(listOf(Aqua, Violet, Pink)), RoundedCornerShape(18.dp)) else Modifier),
+                contentAlignment = Alignment.Center) {
+                if (value == "auto") Row(Modifier.fillMaxSize()) {
+                    Box(Modifier.weight(1f).fillMaxHeight().background(Color(0xFF0D2029)))
+                    Box(Modifier.weight(1f).fillMaxHeight().background(Color.White))
+                } else Box(Modifier.fillMaxSize().background(when (value) {
+                    "light" -> Brush.linearGradient(listOf(Color.White, Color(0xFFDCE9F5)))
+                    "amoled" -> Brush.linearGradient(listOf(Color.Black, Color(0xFF2A2A2A)))
+                    else -> Brush.linearGradient(listOf(Color(0xFF0D2029), Color(0xFF274B8F)))
+                }))
+                if (selected) Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp).background(Color(0xFF34C759), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(label, color = if (selected) Ink else Muted, fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+        }
+    }
+
+    // Wallpaper accent swatch: changes the mesh background colours.
+    @Composable private fun AccentSwatch(label: String, c1: Color, c2: Color, value: String) {
+        val selected = meshAccent == value
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(62.dp).clip(RoundedCornerShape(18.dp)).clickable {
+                meshAccent = value; prefs.edit().putString("meshAccent", value).apply()
+            }
+                .then(if (selected) Modifier.border(2.dp, Brush.linearGradient(listOf(Aqua, Violet, Pink)), RoundedCornerShape(18.dp)) else Modifier)
+                .background(Brush.linearGradient(listOf(c1, c2)), RoundedCornerShape(18.dp)), contentAlignment = Alignment.Center) {
+                if (selected) Box(Modifier.align(Alignment.TopEnd).padding(4.dp).size(18.dp).background(Color(0xFF34C759), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(12.dp))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(label, color = if (selected) Ink else Muted, fontSize = 11.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+        }
+    }
+
+    // Round glass button for the Play option sheet.
+    @Composable private fun OptionCircle(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, active: Boolean, action: () -> Unit) {
+        Column(Modifier.width(72.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(Modifier.size(58.dp).iosGlass(CircleShape, effectiveTheme == "light").clip(CircleShape).clickable(onClick = action)
+                .background(if (active) Aqua.copy(alpha = .28f) else Color.Transparent, CircleShape), contentAlignment = Alignment.Center) {
+                Icon(icon, label, tint = if (active) Aqua else Ink, modifier = Modifier.size(26.dp))
+            }
+            Spacer(Modifier.height(5.dp))
+            Text(label, color = if (active) Aqua else Ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+
+    // Glass side menu (XPlayer-style drawer), sliding in from the right.
+    @Composable private fun GlassDrawer() {
+        Box(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(.45f)).clickable { drawerOpen = false })
+            Box(Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(300.dp)
+                .iosGlass(RoundedCornerShape(topStart = 28.dp, bottomStart = 28.dp), effectiveTheme == "light")) {
+                Box(Modifier.matchParentSize().background(Brush.linearGradient(
+                    listOf(Color.White.copy(.18f), Color.Transparent),
+                    start = Offset.Zero, end = Offset(600f, 600f))))
+                Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 28.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(44.dp).background(Brush.linearGradient(listOf(Aqua, Violet)), RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Default.PlayCircle, null, tint = Color.White, modifier = Modifier.size(26.dp))
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text("A PLAYER", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                            Text("Your offline cinema", color = Muted, fontSize = 11.sp)
+                        }
+                        IconButton(onClick = { drawerOpen = false }) { Icon(Icons.Default.Close, "Close", tint = Muted) }
+                    }
+                    Spacer(Modifier.height(22.dp))
+                    DrawerItem(Icons.Default.RssFeed, "Network Stream") { drawerOpen = false; dialog = "stream" }
+                    DrawerItem(Icons.Default.Palette, "Theme") { drawerOpen = false; dialog = "theme" }
+                    DrawerItem(Icons.Default.Tune, "Equalizer") { drawerOpen = false; dialog = "sound" }
+                    DrawerItem(Icons.Default.Lock, "Private videos") { drawerOpen = false; openVault() }
+                    DrawerItem(Icons.Default.Refresh, "Refresh") { drawerOpen = false; requestLibraryPermission() }
+                    DrawerItem(Icons.Default.Settings, "Settings") { drawerOpen = false; dialog = "settings" }
+                    Spacer(Modifier.weight(1f))
+                    Text("A PLAYER 2.2 · Liquid glass", color = Muted, fontSize = 11.sp)
+                }
+            }
+        }
+    }
+
+    @Composable private fun DrawerItem(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, click: () -> Unit) {
+        Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).clickable(onClick = click).padding(vertical = 13.dp, horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(icon, null, tint = Aqua, modifier = Modifier.size(21.dp))
+            Spacer(Modifier.width(14.dp))
+            Text(label, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+
+    // iOS-wallpaper gradient mesh: large soft colour blobs over a deep base,
+    // genuinely blurred, so the frosted-glass panels above it have something
+    // colourful to show through. This is what makes the glass read as glass —
+    // on the old flat navy gradient the translucent panels were invisible.
+    @Composable private fun MeshBackground() {
+        val light = effectiveTheme == "light"
+        val amoled = effectiveTheme == "amoled"
+        Box(Modifier.fillMaxSize().background(if (light) Color(0xFFF4F8FF) else if (amoled) Color.Black else Color(0xFF05070F))) {
+            Canvas(Modifier.fillMaxSize().blur(26.dp)) {
+                val w = size.width; val h = size.height
+                fun blob(cx: Float, cy: Float, r: Float, color: Color, alpha: Float) {
+                    drawCircle(
+                        brush = Brush.radialGradient(listOf(color.copy(alpha = alpha), Color.Transparent), center = Offset(cx, cy), radius = r),
+                        radius = r, center = Offset(cx, cy))
+                }
+                if (light) {
+                    blob(w * .85f, h * .06f, w * .75f, Color(0xFF7ED4FF), .55f)
+                    blob(w * .05f, h * .28f, w * .65f, Color(0xFFC9A7FF), .50f)
+                    blob(w * .90f, h * .55f, w * .70f, Color(0xFFFFB3D9), .45f)
+                    blob(w * .15f, h * .85f, w * .70f, Color(0xFF8FF5D2), .45f)
+                } else if (amoled) {
+                    blob(w * .85f, h * .08f, w * .70f, Aqua, .10f)
+                    blob(w * .10f, h * .75f, w * .65f, Violet, .10f)
+                } else {
+                    val palette = when (meshAccent) {
+                        "aurora" -> listOf(Color(0xFF8B5CF6), Color(0xFFD946EF), Color(0xFF22D3EE), Color(0xFF6366F1))
+                        "sunset" -> listOf(Color(0xFFF97316), Color(0xFFEF4444), Color(0xFF8B5CF6), Color(0xFFF59E0B))
+                        "forest" -> listOf(Color(0xFF10B981), Color(0xFF14B8A6), Color(0xFF84CC16), Color(0xFF0EA5E9))
+                        else -> listOf(Color(0xFF2E9BD6), Color(0xFF6D4BD8), Color(0xFFC24B8A), Color(0xFF0E7C86))
+                    }
+                    blob(w * .85f, h * .05f, w * .80f, palette[0], .55f)
+                    blob(w * .02f, h * .30f, w * .70f, palette[1], .50f)
+                    blob(w * .95f, h * .55f, w * .75f, palette[2], .42f)
+                    blob(w * .10f, h * .88f, w * .75f, palette[3], .50f)
+                    blob(w * .55f, h * .45f, w * .55f, Color(0xFF274B8F), .35f)
+                }
+            }
+            // soft vignette so cards and text stay readable
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+                listOf(Color.Transparent, Color.Black.copy(alpha = if (light) .05f else .18f)))))
+        }
+    }
+
+    // iPhone-style liquid glass (v2.2): much more luminous translucent fill,
+    // specular radial highlight, bright gradient hairline border and a soft
+    // aqua glow shadow. Every card, pill, button and dialog in A PLAYER goes
+    // through here so the whole app feels like one piece of frosted glass.
     private fun Modifier.iosGlass(shape: Shape, light: Boolean) =
-        this.shadow(18.dp, shape, ambientColor = Color.Black.copy(alpha = .28f), spotColor = Color.Black.copy(alpha = .28f))
+        this.shadow(20.dp, shape, ambientColor = Color.Black.copy(alpha = .32f), spotColor = Aqua.copy(alpha = .20f))
             .clip(shape)
             .background(Brush.verticalGradient(
-                if (light) listOf(Color.White.copy(.88f), Color.White.copy(.66f), Color.White.copy(.52f))
-                else listOf(Color.White.copy(.20f), Color.White.copy(.11f), Color.White.copy(.06f))))
-            .border(1.dp, Brush.linearGradient(
-                listOf(Color.White.copy(if (light) .95f else .55f), Color.White.copy(if (light) .55f else .16f),
-                    Color.White.copy(if (light) .80f else .30f)),
+                if (light) listOf(Color.White.copy(.92f), Color.White.copy(.72f), Color.White.copy(.58f))
+                else listOf(Color.White.copy(.34f), Color.White.copy(.22f), Color.White.copy(.13f))))
+            .background(Brush.radialGradient(
+                listOf(Color.White.copy(if (light) .35f else .22f), Color.Transparent),
+                center = Offset.Zero, radius = 900f), shape)
+            .border(1.5.dp, Brush.linearGradient(
+                listOf(Color.White.copy(if (light) 1f else .75f), Color.White.copy(if (light) .60f else .22f),
+                    Color.White.copy(if (light) .85f else .45f)),
                 start = Offset.Zero, end = Offset(900f, 900f)), shape)
 
     @Composable private fun Glass(content: @Composable () -> Unit) {
-        val shape = RoundedCornerShape(24.dp)
-        val light = theme == "light"
+        val shape = RoundedCornerShape(28.dp)
+        val light = effectiveTheme == "light"
         Box(Modifier.iosGlass(shape, light)) {
             // diagonal sheen, brightest at the top-left, like light on glass
             Box(Modifier.matchParentSize().background(Brush.linearGradient(
-                listOf(Color.White.copy(if (light) .30f else .15f), Color.Transparent),
+                listOf(Color.White.copy(if (light) .38f else .22f), Color.Transparent),
                 start = Offset.Zero, end = Offset(700f, 700f))))
             // hairline highlight along the top edge
             Box(Modifier.fillMaxWidth().height(1.dp).padding(horizontal = 24.dp)
-                .background(Color.White.copy(if (light) .75f else .40f)).align(Alignment.TopCenter))
+                .background(Color.White.copy(if (light) .80f else .55f)).align(Alignment.TopCenter))
             content()
         }
     }
 
     @Composable private fun Pill(text: String, active: Boolean, click: () -> Unit) {
         val shape = RoundedCornerShape(15.dp)
-        Box(Modifier.iosGlass(shape, theme == "light").clip(shape).clickable(onClick = click)
-            .background(if (active) Aqua.copy(alpha = .22f) else Color.Transparent, shape)
+        Box(Modifier.iosGlass(shape, effectiveTheme == "light").clip(shape).clickable(onClick = click)
+            .then(if (active) Modifier.background(Brush.linearGradient(listOf(Aqua.copy(.6f), Violet.copy(.6f))), shape) else Modifier)
             .padding(horizontal = 14.dp, vertical = 10.dp)) {
-            Text(text, color = if (active) Aqua else Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            Text(text, color = if (active) Color.White else Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
         }
     }
 
     @Composable private fun CircleButton(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String,
         modifier: Modifier = Modifier, big: Boolean = false, selected: Boolean = false, click: () -> Unit) {
-        Box(Modifier.then(modifier).size(if (big) 66.dp else 42.dp).iosGlass(CircleShape, theme == "light")
-            .clip(CircleShape).clickable(onClick = click)
-            .background(if (big || selected) Aqua.copy(alpha = .25f) else Color.Transparent, CircleShape),
-            contentAlignment = Alignment.Center) {
-            Icon(icon, label, tint = if (big || selected) Aqua else Ink, modifier = Modifier.size(if (big) 31.dp else 22.dp))
+        Box(Modifier.then(modifier).size(if (big) 66.dp else 42.dp), contentAlignment = Alignment.Center) {
+            // aqua glow ring behind the big play button
+            if (big) Box(Modifier.matchParentSize().background(Brush.radialGradient(
+                listOf(Aqua.copy(.55f), Aqua.copy(.10f), Color.Transparent)), CircleShape))
+            Box(Modifier.matchParentSize().iosGlass(CircleShape, effectiveTheme == "light")
+                .clip(CircleShape).clickable(onClick = click)
+                .background(if (big || selected) Aqua.copy(alpha = .28f) else Color.Transparent, CircleShape),
+                contentAlignment = Alignment.Center) {
+                Icon(icon, label, tint = if (big || selected) Aqua else Ink, modifier = Modifier.size(if (big) 31.dp else 22.dp))
+            }
         }
     }
 
     @Composable private fun ActionChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier = Modifier, click: () -> Unit) {
         val shape = RoundedCornerShape(15.dp)
-        Box(Modifier.then(modifier).iosGlass(shape, theme == "light").clip(shape).clickable(onClick = click)) {
+        Box(Modifier.then(modifier).iosGlass(shape, effectiveTheme == "light").clip(shape).clickable(onClick = click)) {
             Row(Modifier.padding(vertical = 11.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                 Icon(icon, null, tint = Aqua, modifier = Modifier.size(17.dp))
                 Spacer(Modifier.width(6.dp))
